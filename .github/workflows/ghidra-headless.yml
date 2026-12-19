@@ -1,0 +1,153 @@
+name: Ghidra headless 逆向分析
+
+# 用法：Actions → 本工作流 → Run workflow，填二进制的下载地址即可。
+# 产物：functions.tsv（函数表）、decompiled.c（伪 C）、summary.json（概览）、
+#       project.tar.zst（可用本地 Ghidra 打开的工程）
+
+on:
+  workflow_dispatch:
+    inputs:
+      binary_url:
+        description: "二进制下载地址（留空则用仓库内 binary_path）"
+        required: false
+        default: ""
+      binary_path:
+        description: "仓库内文件路径（相对仓库根，如 firmware/app.bin）"
+        required: false
+        default: ""
+      archive_member:
+        description: "下载物是 zip 时要提取的成员路径（如 lib/arm64-v8a/libx.so），留空不提取"
+        required: false
+        default: ""
+      name:
+        description: "产物名（字母数字和 - _ .）"
+        required: true
+        default: "target"
+      lang_id:
+        description: "强制语言规范（留空自动识别），如 x86:LE:64:default / AARCH64:LE:64:v8A / ARM:LE:32:v7"
+        required: false
+        default: ""
+      min_bytes:
+        description: "小于该字节数的函数不反编译"
+        required: false
+        default: "8"
+      timeout_secs:
+        description: "单函数反编译超时（秒）"
+        required: false
+        default: "60"
+      analyze_minutes:
+        description: "自动分析阶段超时（分钟）"
+        required: false
+        default: "120"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghidra-${{ inputs.name }}
+  cancel-in-progress: false
+
+env:
+  GHIDRA_VERSION: "12.2_PUBLIC_20261016"
+  GHIDRA_DIR: ghidra_12.2_PUBLIC
+  GHIDRA_SHA: "" # 可选：zip 的 sha256，填了就校验
+
+jobs:
+  reverse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
+    steps:
+      - name: 检出仓库（取脚本）
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: ghidra-scripts
+          sparse-checkout-cone-mode: false
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: 缓存 Ghidra
+        uses: actions/cache@v4
+        with:
+          path: /opt/ghidra.zip
+          key: ghidra-${{ env.GHIDRA_VERSION }}
+
+      - name: 下载 Ghidra
+        run: |
+          set -euo pipefail
+          URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION%%_PUBLIC*}_build/ghidra_${GHIDRA_VERSION}.zip"
+          if [ ! -f /opt/ghidra.zip ]; then
+            sudo mkdir -p /opt && curl -fL --retry 5 --retry-delay 5 -o /opt/ghidra.zip "$URL"
+          fi
+          if [ -n "${GHIDRA_SHA}" ]; then
+            echo "$GHIDRA_SHA  /opt/ghidra.zip" | sha256sum -c -
+          fi
+          sudo unzip -q /opt/ghidra.zip -d /opt
+          sudo chmod +x "/opt/$GHIDRA_DIR/support/analyzeHeadless"
+
+      - name: 准备目标文件
+        env:
+          BINARY_URL: ${{ inputs.binary_url }}
+          BINARY_PATH: ${{ inputs.binary_path }}
+          ARCHIVE_MEMBER: ${{ inputs.archive_member }}
+        run: |
+          set -euo pipefail
+          mkdir -p work out
+          if [ -n "$BINARY_URL" ]; then
+            curl -fL --retry 3 -o work/download.bin "$BINARY_URL"
+            src=work/download.bin
+          elif [ -n "$BINARY_PATH" ]; then
+            src="$BINARY_PATH"
+          else
+            echo "::error::binary_url 和 binary_path 至少填一个"; exit 1
+          fi
+          if [ -n "$ARCHIVE_MEMBER" ]; then
+            unzip -p "$src" "$ARCHIVE_MEMBER" > work/target.bin
+          else
+            cp "$src" work/target.bin
+          fi
+          ls -l work/target.bin
+          file work/target.bin || true
+          sha256sum work/target.bin
+
+      - name: 载入 + 自动分析 + 导出反编译
+        env:
+          LANG_ID: ${{ inputs.lang_id }}
+          MIN_BYTES: ${{ inputs.min_bytes }}
+          TIMEOUT_SECS: ${{ inputs.timeout_secs }}
+          ANALYZE_MINUTES: ${{ inputs.analyze_minutes }}
+        run: |
+          set -euo pipefail
+          args=(-import work/target.bin -overwrite
+                -analysisTimeoutPerFile "$ANALYZE_MINUTES"
+                -scriptPath "$GITHUB_WORKSPACE/ghidra-scripts"
+                -postScript ExportDecomp.java "$GITHUB_WORKSPACE/out" "$MIN_BYTES" "$TIMEOUT_SECS")
+          [ -n "$LANG_ID" ] && args+=(-processor "$LANG_ID")
+          mkdir -p work/proj
+          "/opt/$GHIDRA_DIR/support/analyzeHeadless" work/proj proj "${args[@]}" 2>&1 | tee out/headless.log
+          [ -f out/summary.json ] || { echo "::error::没有生成 summary.json，见 out/headless.log"; exit 1; }
+          head -40 out/summary.json
+
+      - name: 打包 Ghidra 工程
+        run: |
+          set -euo pipefail
+          tar -C work -I 'zstd -19 -T0' -cf "out/project.tar.zst" proj
+          ls -lh out
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghidra-${{ inputs.name }}
+          path: |
+            out/functions.tsv
+            out/decompiled.c
+            out/summary.json
+            out/headless.log
+            out/project.tar.zst
+          compression-level: 6
+          retention-days: 14
+          if-no-files-found: error
+# 注：部分内容可能由AI生成
