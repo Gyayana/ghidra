@@ -1,30 +1,59 @@
 name: Ghidra headless 逆向分析
 
-# 用法：Actions → 本工作流 → Run workflow，填二进制的下载地址即可。
-# 产物：functions.tsv（函数表）、decompiled.c（伪 C）、summary.json（概览）、
-#       project.tar.zst（可用本地 Ghidra 打开的工程）
+# 用法：Actions → 本工作流 → Run workflow，填二进制或安装包的下载地址即可。
+# 流程：下载 → 拆安装包 → 盘点 → .NET 走 ILSpy / 原生程序脱 UPX 后走 Ghidra → 上传产物
+#
+# 产物（一个 artifact）：
+#   index.tsv        每个文件一行：类别、架构、用了哪个工具、成功与否、函数数
+#   inventory.tsv    拆出来的全部文件清单（含没选中的，写明原因）；退回分析输入文件本身时，拆出清单改名 inventory-unpacked.tsv
+#   unpack.log       拆包过程
+#   <序号>-<文件名>/ 原生程序：functions.tsv、decompiled.c、summary.json
+#   <序号>-<文件名>.net/   .NET：反编译出的 C# 源码
+#   headless.log     Ghidra / ILSpy 日志
+#
+# 仓库里需要的文件：
+#   .github/workflows/ghidra-headless.yml   本文件
+#   ghidra-scripts/ExportDecomp.java        反编译导出脚本
+#   tools/{peinfo.py,unpack.sh,select.py,analyze.sh}
 
 on:
   workflow_dispatch:
     inputs:
       binary_url:
-        description: "二进制下载地址（留空则用仓库内 binary_path）"
+        description: "二进制或安装包的下载地址（留空则用仓库内 binary_path）"
         required: false
         default: ""
       binary_path:
-        description: "仓库内文件路径（相对仓库根，如 firmware/app.bin）"
+        description: "仓库内文件路径（相对仓库根）"
         required: false
         default: ""
       archive_member:
-        description: "下载物是 zip 时要提取的成员路径（如 lib/arm64-v8a/libx.so），留空不提取"
+        description: "下载物是 zip 时要提取的成员路径（留空不提取）"
         required: false
         default: ""
       name:
         description: "产物名（字母数字和 - _ .）"
         required: true
         default: "target"
+      runner:
+        description: "运行环境"
+        type: choice
+        options: [ubuntu-latest, ubuntu-24.04]
+        default: ubuntu-latest
+      max_files:
+        description: "安装包里最多分析多少个程序文件（按大小从大到小；大程序每个要分析好几分钟）"
+        required: false
+        default: "20"
+      min_file_bytes:
+        description: "小于该字节数的程序文件不分析"
+        required: false
+        default: "16384"
+      exclude_regex:
+        description: "文件名排除正则（留空用内置的运行库名单，填 NONE 不排除）"
+        required: false
+        default: ""
       lang_id:
-        description: "强制语言规范（留空自动识别），如 x86:LE:64:default / AARCH64:LE:64:v8A / ARM:LE:32:v7"
+        description: "强制 Ghidra 语言规范，对所有原生文件生效（留空按文件头自动判断），如 x86:LE:64:default"
         required: false
         default: ""
       min_bytes:
@@ -36,9 +65,13 @@ on:
         required: false
         default: "60"
       analyze_minutes:
-        description: "自动分析阶段超时（分钟）"
+        description: "每个文件的自动分析阶段超时（分钟）"
         required: false
         default: "120"
+      keep_project:
+        description: "保留 Ghidra 工程（体积大，默认不保留）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -51,23 +84,47 @@ env:
   GHIDRA_VERSION: "12.2_PUBLIC_20261016"
   GHIDRA_DIR: ghidra_12.2_PUBLIC
   GHIDRA_SHA: "" # 可选：zip 的 sha256，填了就校验
+  ILSPYCMD_VERSION: "9.*"
 
 jobs:
   reverse:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 720
     steps:
       - name: 检出仓库（取脚本）
         uses: actions/checkout@v4
         with:
-          sparse-checkout: ghidra-scripts
+          sparse-checkout: |
+            ghidra-scripts
+            tools
           sparse-checkout-cone-mode: false
 
-      - name: 安装 JDK 21
+      - name: 腾出磁盘空间
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - name: 安装拆包工具
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q 7zip innoextract msitools unshield cabextract upx-ucl \
+            zstd xz-utils bzip2 file > /dev/null
+          7z i | head -3
+          for t in innoextract msiextract unshield cabextract upx; do printf '%s: ' "$t"; command -v "$t"; done
+
+      # Ghidra 12.2 的 application.properties 写着 java.min=25，21 起不来
+      - name: 安装 JDK 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
+
+      - name: 安装 .NET SDK（给 ILSpy 用）
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
       - name: 缓存 Ghidra
         uses: actions/cache@v4
@@ -111,42 +168,46 @@ jobs:
           fi
           ls -l work/target.bin
           file work/target.bin || true
-          sha256sum work/target.bin
+          sha256sum work/target.bin | tee out/sha256.txt
 
-      - name: 载入 + 自动分析 + 导出反编译
+      - name: 拆包 + 分析
         env:
-          LANG_ID: ${{ inputs.lang_id }}
+          TARGET: ${{ github.workspace }}/work/target.bin
+          WORK: ${{ github.workspace }}/work/run
+          OUT: ${{ github.workspace }}/out
+          GHIDRA_HOME: /opt/${{ env.GHIDRA_DIR }}
           MIN_BYTES: ${{ inputs.min_bytes }}
-          TIMEOUT_SECS: ${{ inputs.timeout_secs }}
+          FN_TIMEOUT: ${{ inputs.timeout_secs }}
           ANALYZE_MINUTES: ${{ inputs.analyze_minutes }}
-        run: |
-          set -euo pipefail
-          args=(-import work/target.bin -overwrite
-                -analysisTimeoutPerFile "$ANALYZE_MINUTES"
-                -scriptPath "$GITHUB_WORKSPACE/ghidra-scripts"
-                -postScript ExportDecomp.java "$GITHUB_WORKSPACE/out" "$MIN_BYTES" "$TIMEOUT_SECS")
-          [ -n "$LANG_ID" ] && args+=(-processor "$LANG_ID")
-          mkdir -p work/proj
-          "/opt/$GHIDRA_DIR/support/analyzeHeadless" work/proj proj "${args[@]}" 2>&1 | tee out/headless.log
-          [ -f out/summary.json ] || { echo "::error::没有生成 summary.json，见 out/headless.log"; exit 1; }
-          head -40 out/summary.json
+          MAX_FILES: ${{ inputs.max_files }}
+          MIN_FILE_BYTES: ${{ inputs.min_file_bytes }}
+          EXCLUDE_RE: ${{ inputs.exclude_regex == 'NONE' && '^$' || inputs.exclude_regex }}
+          LANG_ID: ${{ inputs.lang_id }}
+          KEEP_PROJECT: ${{ inputs.keep_project }}
+        run: bash tools/analyze.sh
 
-      - name: 打包 Ghidra 工程
+      - name: 结果汇总
+        if: always()
         run: |
-          set -euo pipefail
-          tar -C work -I 'zstd -19 -T0' -cf "out/project.tar.zst" proj
-          ls -lh out
+          {
+            echo '```'
+            cat out/unpack.log 2>/dev/null | tail -40
+            echo
+            column -t -s $'\t' out/index.tsv 2>/dev/null || cat out/index.tsv
+            echo '```'
+            du -sh out
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: 上传产物
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ghidra-${{ inputs.name }}
           path: |
-            out/functions.tsv
-            out/decompiled.c
-            out/summary.json
-            out/headless.log
-            out/project.tar.zst
+            out/*.tsv
+            out/*.log
+            out/*.txt
+            out/*/
           compression-level: 6
           retention-days: 14
           if-no-files-found: error
