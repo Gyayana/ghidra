@@ -229,11 +229,12 @@ public final class NumericUtilities {
 		try {
 
 			// Check size
-			if (new BigInteger(s, radix).compareTo(max) > 0) {
+			BigInteger magnitude = new BigInteger(s, radix);
+			if (magnitude.compareTo(max) > 0) {
 				throw new NumberFormatException(s + " exceeds maximum data type size.");
 			}
 
-			return func.apply(new BigInteger(sign + s, radix));
+			return func.apply(sign.equals("-") ? magnitude.negate() : magnitude);
 		}
 		catch (NumberFormatException e) {
 			// A little hacky, but the message should be complete and report the original string
@@ -251,17 +252,26 @@ public final class NumericUtilities {
 		if (s.length() == p + 1 && s.charAt(p) == '0') {
 			return BigInteger.ZERO;
 		}
+		int radix = 10;
 		if (s.regionMatches(true, p, HEX_PREFIX_X, 0, HEX_PREFIX_X.length())) {
-			return new BigInteger(s.substring(p + HEX_PREFIX_X.length()), 16);
+			p += HEX_PREFIX_X.length();
+			radix = 16;
 		}
-		if (s.regionMatches(true, p, BIN_PREFIX, 0, BIN_PREFIX.length())) {
-			return new BigInteger(s.substring(p + BIN_PREFIX.length()), 2);
+		else if (s.regionMatches(true, p, BIN_PREFIX, 0, BIN_PREFIX.length())) {
+			p += BIN_PREFIX.length();
+			radix = 2;
 		}
 		// Check last, because prefix is shortest.
-		if (s.regionMatches(true, p, OCT_PREFIX, 0, OCT_PREFIX.length())) {
-			return new BigInteger(s.substring(p + OCT_PREFIX.length()), 8);
+		else if (s.regionMatches(true, p, OCT_PREFIX, 0, OCT_PREFIX.length())) {
+			p += OCT_PREFIX.length();
+			radix = 8;
 		}
-		return new BigInteger(s.substring(p), 10);
+
+		// The optional sign was already consumed before the radix prefix.
+		if (s.startsWith("+", p) || s.startsWith("-", p)) {
+			throw new NumberFormatException("Misplaced sign in " + s);
+		}
+		return new BigInteger(s.substring(p), radix);
 	}
 
 	/**
@@ -409,11 +419,13 @@ public final class NumericUtilities {
 	 * @return the double
 	 */
 	public static double unsignedLongToDouble(long val) {
-		double dVal = val & 0x7FFF_FFFF_FFFF_FFFFL;
-		if (val < 0) {
-			dVal += 0x1.0p63;
+		if (val >= 0) {
+			return val;
 		}
-		return dVal;
+		// Halve the unsigned value to fit in a signed long. Preserve a discarded 1 in
+		// the low bit so a value just above a rounding midpoint cannot become a tie.
+		long half = (val >>> 1) | (val & 1);
+		return (double) half * 2;
 	}
 
 	/**

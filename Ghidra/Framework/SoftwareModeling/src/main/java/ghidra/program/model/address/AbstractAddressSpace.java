@@ -17,7 +17,8 @@ package ghidra.program.model.address;
 
 import java.math.BigInteger;
 
-import ghidra.util.*;
+import ghidra.util.NumericUtilities;
+import ghidra.util.StringUtilities;
 import ghidra.util.exception.AssertException;
 
 abstract class AbstractAddressSpace implements AddressSpace {
@@ -35,7 +36,8 @@ abstract class AbstractAddressSpace implements AddressSpace {
 	protected long spaceSize; // number of address locations (2^size * unitSize) - is always even number (spaceSize=0 when all 64-bits of address offset are used)
 	protected final int spaceID;
 
-	private Integer hashcode;
+	private int hashcode;
+	private boolean hashComputed;
 	private boolean showSpaceName; // show space name when displaying an address	
 	private boolean hasMemoryMappedRegisters = false;
 
@@ -169,7 +171,7 @@ abstract class AbstractAddressSpace implements AddressSpace {
 			case 8:
 				return byteOffset >>> 3;
 		}
-		return MathUtilities.unsignedDivide(byteOffset, wordSize);
+		return Long.divideUnsigned(byteOffset, wordSize);
 	}
 
 	@Override
@@ -557,8 +559,9 @@ abstract class AbstractAddressSpace implements AddressSpace {
 
 	@Override
 	public final int hashCode() {
-		if (hashcode == null) {
+		if (!hashComputed) {
 			hashcode = computeHashCode();
+			hashComputed = true;
 		}
 		return hashcode;
 	}

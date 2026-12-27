@@ -3456,6 +3456,37 @@ void ProtoStoreInternal::encode(Encoder &encoder) const
   encoder.closeElement(ELEM_INTERNALLIST);
 }
 
+/// \brief Calculate storage for input and output parameters given a list of data-type \b pieces
+///
+/// ParameterPieces initially only contain data-type info.  This method fills in the Address
+/// for each element of \b pieces.  pieces[0] is the output data-type.
+/// If the model, calls for a \e hidden \e return parameter, an extra ParameterPiece is inserted in the list.
+/// \param pieces is the list of data-types
+/// \param proto holds the ProtoModel and any other accumulated knowledge about the prototype
+void ProtoStoreInternal::generateStorage(vector<ParameterPieces> &pieces,PrototypePieces &proto)
+
+{
+  proto.outtype = pieces[0].type;
+  for(int4 i=1;i<pieces.size();++i) // Save off the decoded types
+    proto.intypes.push_back( pieces[i].type );
+  vector<ParameterPieces> addrPieces;
+  proto.model->assignParameterStorage(proto,addrPieces,true);
+  addrPieces.swap(pieces);
+  bool hashiddenret = false;
+  uint4 k = 0;
+  for(uint4 i=0;i<pieces.size();++i) {
+    if ((pieces[i].flags & ParameterPieces::hiddenretparm)!=0) {
+	hashiddenret = true;
+	continue;	// Increment i but not k
+    }
+    pieces[i].flags = addrPieces[k].flags;		// Use the original flags
+    k = k + 1;
+  }
+  if (pieces[0].addr.isInvalid() && !hashiddenret) {	// If could not get valid storage for output
+    pieces[0].flags &= ~((uint4)ParameterPieces::typelock);		// Treat as unlocked void
+  }
+}
+
 void ProtoStoreInternal::decode(Decoder &decoder,ProtoModel *model)
 
 {
@@ -3526,25 +3557,8 @@ void ProtoStoreInternal::decode(Decoder &decoder,ProtoModel *model)
   decoder.closeElement(elemId);
   ProtoParameter *curparam;
   if (!addressesdetermined) {
-    // If addresses for parameters are not provided, use
-    // the model to derive them from type info
-    proto.outtype = pieces[0].type;
-    for(int4 i=1;i<pieces.size();++i) // Save off the decoded types
-      proto.intypes.push_back( pieces[i].type );
-    vector<ParameterPieces> addrPieces;
-    model->assignParameterStorage(proto,addrPieces,true);
-    addrPieces.swap(pieces);
-    uint4 k = 0;
-    for(uint4 i=0;i<pieces.size();++i) {
-      if ((pieces[i].flags & ParameterPieces::hiddenretparm)!=0)
-	continue;	// Increment i but not k
-      pieces[i].flags = addrPieces[k].flags;		// Use the original flags
-      k = k + 1;
-    }
-    if (pieces[0].addr.isInvalid()) {	// If could not get valid storage for output
-      pieces[0].flags &= ~((uint4)ParameterPieces::typelock);		// Treat as unlocked void
-    }
-    curparam = setOutput(pieces[0]);
+    generateStorage(pieces,proto);
+    curparam = setOutput(pieces[0]);		/// The storage for output may have been altered
     curparam->setTypeLock((pieces[0].flags & ParameterPieces::typelock)!=0);
   }
   uint4 j=0;
@@ -3778,6 +3792,7 @@ FuncProto::FuncProto(void)
   flags = 0;
   injectid = -1;
   returnBytesConsumed = 0;
+  extrapop = ProtoModel::extrapop_unknown;
 }
 
 /// \param op2 is the other function prototype to copy into \b this
@@ -3801,8 +3816,8 @@ void FuncProto::copy(const FuncProto &op2)
 void FuncProto::copyFlowEffects(const FuncProto &op2)
 
 {
-  flags &= ~((uint4)(is_inline|no_return));
-  flags |= op2.flags & (is_inline|no_return);
+  flags &= ~((uint4)(is_inline|no_return|does_modify));
+  flags |= op2.flags & (is_inline|no_return|does_modify);
   injectid = op2.injectid;
 }
 
@@ -4016,16 +4031,20 @@ void FuncProto::clearInput(void)
   flags &= ~((uint4)voidinputlock); // If a void was locked in clear it
 }
 
-/// Set the id directly.
-/// \param id is the new id
-void FuncProto::setInjectId(int4 id)
+/// Set the inject directly.
+/// \param id is the id associated with the payload
+/// \param payload is the payload to set (may be null)
+void FuncProto::setInject(int4 id,InjectPayload *payload)
 
 {
-  if (id < 0)
+  if (payload == (InjectPayload *)0)
     cancelInjectId();
   else {
     injectid = id;
-    flags |= is_inline;
+    if (payload->getType() == InjectPayload::MODIFY_TYPE)
+      flags |= does_modify;
+    else
+      flags |= is_inline;
   }
 }
 
@@ -4033,7 +4052,7 @@ void FuncProto::cancelInjectId(void)
 
 {
   injectid = -1;
-  flags &= ~((uint4)is_inline);
+  flags &= ~((uint4)is_inline|does_modify);
 }
 
 /// \brief Update input parameters based on active trials
@@ -4504,7 +4523,7 @@ bool FuncProto::isCompatible(const FuncProto &op2) const
   }
 
   if (injectid != op2.injectid) return false;
-  if ((flags&(is_inline|no_return)) != (op2.flags&(is_inline|no_return)))
+  if ((flags&(is_inline|no_return|does_modify)) != (op2.flags&(is_inline|no_return|does_modify)))
     return false;
   if (effectlist.size() != op2.effectlist.size()) return false;
   for(int4 i=0;i<effectlist.size();++i)
@@ -4755,8 +4774,12 @@ void FuncProto::decode(Decoder &decoder,Architecture *glb)
       decoder.openElement();
       string injectString = decoder.readString(ATTRIB_CONTENT);
       injectid = glb->pcodeinjectlib->getPayloadId(InjectPayload::CALLFIXUP_TYPE,injectString);
-      flags |= is_inline;
       decoder.closeElement(subId);
+      InjectPayload *payload = glb->pcodeinjectlib->getPayload(injectid);
+      if (payload->getType() == InjectPayload::MODIFY_TYPE)
+	flags |= does_modify;
+      else
+	flags |= is_inline;
     }
     else if (subId == ELEM_INTERNALLIST) {
       store->decode(decoder,model);

@@ -263,6 +263,15 @@ public class NumericUtilitiesTest {
 	}
 
 	@Test
+	public void testUnsignedLongToDouble() {
+		// At this magnitude, adjacent doubles are 2048 apart.
+		long base = 0xc000000000000000L;
+		double lower = 0x1.8p63;
+		assertEquals(lower, NumericUtilities.unsignedLongToDouble(base + 1024), 0.0);
+		assertEquals(Math.nextUp(lower), NumericUtilities.unsignedLongToDouble(base + 1025), 0.0);
+	}
+
+	@Test
 	public void testGetUnsignedAlignedValue() {
 
 		assertEquals(0, NumericUtilities.getUnsignedAlignedValue(0xffffffffffffffffL, 8));
@@ -309,6 +318,14 @@ public class NumericUtilitiesTest {
 		assertEquals(errorMessage, expected.length, actual.length);
 		for (int i = 0; i < expected.length; i++) {
 			assertEquals(errorMessage, expected[i], actual[i]);
+		}
+	}
+
+	@Test
+	public void testDecodeBigIntegerRejectsMisplacedSigns() {
+		for (String input : List.of("--1", "+-1", "0x-1", "-0X+1", "0b+1", "0-7")) {
+			assertThrows(input, NumberFormatException.class,
+				() -> NumericUtilities.decodeBigInteger(input));
 		}
 	}
 
